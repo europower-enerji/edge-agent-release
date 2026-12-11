@@ -108,6 +108,8 @@ a site name or a site number: the agent asks Votech which sites it serves. You r
 | `MQTT_PORT`           | The broker's port                                                                                                              | `443` (or `8883` only when Votech says so)       |
 | `MQTT_USE_TLS`        | Encryption, always on                                                                                                          | `true`                                           |
 | `MQTT_WEBSOCKET_PATH` | The broker's web path on port 443 (not used with port 8883)                                                                    | `/mqtt`                                          |
+| `ALLOWED_NETWORKS` | Optional. The networks of your devices, comma-separated. With a list the agent connects to no address outside it. | `10.20.0.0/16` |
+| `CONTROLS_ENABLED` | Optional, off. Lets the agent send commands (for example open a breaker) to your devices. Leave it off unless Votech commissioned and tested your site's control path with you. Every command is written to `commands-<date>.log` in the agent's log folder and kept 90 days. | `false` |
 | The device list       | Every RTU or meter the agent reads: its IP address and port, or its COM port for Modbus RTU                                    | `192.168.10.21` port `2404`                      |
 
 **Check:**
@@ -538,6 +540,39 @@ if ((Get-Content C:\VotechSetup\votech-edge-agent-windows-x64.zip.sha256).Split(
 `C:\VotechSetup` on the agent computer (USB stick, a network share, or copy and paste over Remote Desktop). Then run
 the checksum check above.
 
+#### 4a. Check the signature
+
+The package is signed on GitHub by Votech's release workflow, when it is built from the published source. This check
+proves it comes from there and was not changed since. Download its signature and cosign, the checking tool (about
+115 MB):
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://github.com/europower-enerji/edge-agent-release/releases/latest/download/votech-edge-agent-windows-x64.zip.sigstore.json -OutFile C:\VotechSetup\votech-edge-agent-windows-x64.zip.sigstore.json
+```
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-windows-amd64.exe -OutFile C:\VotechSetup\cosign.exe
+```
+
+```powershell
+if ((Get-FileHash C:\VotechSetup\cosign.exe -Algorithm SHA256).Hash -eq '0A5ABB35F16B18266D6F3991CB69F8933C4449C1EAFB475AE57BDE554B273DDF') { 'cosign: OK' } else { 'cosign: DIFFERENT' }
+```
+
+```powershell
+C:\VotechSetup\cosign.exe verify-blob --bundle C:\VotechSetup\votech-edge-agent-windows-x64.zip.sigstore.json --certificate-identity-regexp '^https://github\.com/europower-enerji/edge-agent-release/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer https://token.actions.githubusercontent.com C:\VotechSetup\votech-edge-agent-windows-x64.zip
+```
+
+**Expected:** `cosign: OK`, then `Verified OK`.
+
+| What you see instead | What to do |
+| --- | --- |
+| `cosign: DIFFERENT` | The checking tool did not download completely: download it again. If it stays different, tell Votech. |
+| `error verifying bundle`, `none of the expected identities matched` or `signature not found` | The package is not the one Votech signed. **Don't install it**: tell Votech. |
+| `no such file` for the `.sigstore.json` file | Download the signature again (first command of this step). |
+
+**Without internet on the agent computer:** run these four commands on the other computer (any 64-bit Windows) before
+you copy the package over.
+
 #### 5. Unpack the package and go to its folder
 
 ```powershell
@@ -705,6 +740,12 @@ sudo curl -fLO https://raw.githubusercontent.com/europower-enerji/edge-agent-rel
 sudo curl -fLO https://raw.githubusercontent.com/europower-enerji/edge-agent-release/main/env.example
 ```
 
+```bash
+sudo curl -fLO https://raw.githubusercontent.com/europower-enerji/edge-agent-release/main/update.sh && sudo chmod +x update.sh
+```
+
+`update.sh` checks the agent's signature now and makes every later upgrade ([Upgrading to a new version](#upgrading-to-a-new-version)).
+
 **Without internet,** download them on your laptop (open each file on
 <https://github.com/europower-enerji/edge-agent-release> and click **Download raw file**), copy them over, for
 example with `scp docker-compose.yml env.example user@agent-computer:/tmp/`, and then on the agent computer:
@@ -722,7 +763,7 @@ agent as a file (`docker load`).
 ls -l /opt/edge-agent
 ```
 
-**Expected:** `docker-compose.yml` and `env.example`.
+**Expected:** `docker-compose.yml`, `env.example` and `update.sh`.
 
 #### 3. Fill in the settings file
 
@@ -743,7 +784,17 @@ sudo docker compose config --quiet
 **Expected:** no output. **If you see `required variable AGENT_KEY is missing a value`** (or another name): that
 setting is empty, or the file is not named exactly `.env` in `/opt/edge-agent`.
 
-#### 5. Start the agent
+#### 5. Check the signature and start the agent
+
+The agent's image is signed on GitHub by Votech's release workflow; `docker-compose.yml` names it by its digest, so the
+image checked is the image that runs. The first check downloads cosign, the checking tool, into `.tools`.
+
+```bash
+sudo ./update.sh --check
+```
+
+**Expected:** `PASS  signature: signed by Votech's release workflow` and `RESULT: PASS`. **If it says `FAIL`:** don't
+start the agent; tell Votech.
 
 ```bash
 sudo docker compose up -d
@@ -865,6 +916,7 @@ line and enter a value.
 | `TENANT_ID`                      | Your organisation's id. The agent then refuses a key of another organisation. Leave it out for a Votech platform agent.                                     |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | Only if Votech gave you separate broker credentials. Without them the agent signs in with its key.                                                          |
 | `MQTT_CA_CERT`, `API_CA_CERT`    | Only if Votech gave you a certificate file (see [Private CA certificate](#private-ca-certificate)).                                                         |
+| `MQTT_CERT_HOST`                 | Only if Votech gave you this address. The agent makes its own key on this computer, gets its certificate from Votech, renews it by itself and connects with it (port 443). The key never leaves this computer. |
 | `DB_PASSWORD`                    | Encrypts the data buffer on disk. Decide **before the first start** and never change it afterwards: the agent can't open its buffer with another password. |
 | `LOG_LEVEL`                      | `Information` (the default). Use `Debug` only when Votech support asks.                                                                                     |
 
@@ -1049,31 +1101,47 @@ Do the installation steps again, in a new PowerShell window opened as administra
 [Run the installer](#6-run-the-installer). The download always takes the newest version.
 
 This time Notepad doesn't open. **Expected:** `PASS  settings kept: C:\ProgramData\EdgeAgent\.env`,
-`== Update the program`, `PASS  agent stopped`, the new version in the `PASS  package:` line, and `RESULT: PASS`. Then
-do [Step 5: Check that the agent works](#step-5-check-that-the-agent-works) again.
+`== Update the program`, `PASS  agent stopped`, `PASS  previous program (...) kept`, the new version in the
+`PASS  package:` line, `PASS  the agent stayed up for 120 s` and `RESULT: PASS`. Then do
+[Step 5: Check that the agent works](#step-5-check-that-the-agent-works) again.
+
+**If the new version does not stay up** for two minutes, the installer puts the previous version back by itself and
+ends with `FAIL  version ... did not stay up; ... runs again`. Send the log lines it shows to Votech.
 
 **Going back to an older version:** on <https://github.com/europower-enerji/edge-agent-release/releases>, open the
 older release and download its `votech-edge-agent-<version>-windows-x64.zip` instead, then unpack it and run the
 installer as above. If the newer version's release notes mention a change of the data buffer, ask Votech first: the
 older version needs the `edge.db.bak-<version>` copy put back.
 
-### Docker
+### Docker on Linux
 
-1. Change the version at the end of the `image:` line in `docker-compose.yml` (Linux: `sudo nano docker-compose.yml`
-   in `/opt/edge-agent`; Docker Desktop: `notepad docker-compose.yml` in `C:\VotechAgent`):
-   ```yaml
-   image: ghcr.io/europower-enerji/edge-agent:4.6.0
-   ```
-   Or download the new `docker-compose.yml` as in the installation: it carries the newest version. Replace only that
-   file and **keep your `.env`**.
-2. Apply the upgrade (Linux with `sudo`):
+In `/opt/edge-agent` (download `update.sh` as in [Make the agent folder and get the files](#2-make-the-agent-folder-and-get-the-files) if it is not there yet):
+
+```bash
+sudo ./update.sh
+```
+
+It upgrades to the newest version (`sudo ./update.sh 4.18.0` for a given one). It checks the new version's signature
+first and changes nothing if the check fails; it changes only the `image:` line of `docker-compose.yml`, so your `.env`
+and your own changes stay. Then it watches the agent for two minutes: if the new version stops or restarts, the
+previous one runs again and it ends with `RESULT: FAIL` (send the lines it shows to Votech). **Expected:**
+`RESULT: PASS. Upgraded to ...`. Then do [Step 5: Check that the agent works](#step-5-check-that-the-agent-works) again.
+
+**Going back to the version before:** `sudo ./update.sh --back`. If the newer version's release notes mention a
+change of the data buffer, ask Votech first.
+
+### Docker Desktop on Windows
+
+1. Download the new `docker-compose.yml` as in the installation: it names the newest version by its signed digest.
+   Replace only that file and **keep your `.env`**.
+2. Apply the upgrade:
    ```bash
    docker compose up -d
    ```
 3. Do [Step 5: Check that the agent works](#step-5-check-that-the-agent-works) again.
 4. Optionally, free disk space by removing the old version: `docker image prune -f`.
 
-**Going back to an older version:** put the older version back on the `image:` line and run `docker compose up -d`.
+**Going back to an older version:** download that version's `docker-compose.yml` from its release on <https://github.com/europower-enerji/edge-agent-release/releases> and run `docker compose up -d`.
 If the newer version's release notes mention a change of the data buffer, ask Votech first.
 
 **Upgrading from 1.8.x (Docker only).** Version 2 reads the new site configuration and needs Votech backend 4.63 or

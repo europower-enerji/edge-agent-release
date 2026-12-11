@@ -1,11 +1,16 @@
 # The release workflow of the public repository europower-enerji/edge-agent-release. deploy/publish-customer-bundle.sh
 # (votech-agent) copies this file to .github/workflows/release.yml there, with every version.
 #
-# For each version tag it builds the Windows package from the source package in source/ (GPL-3.0-only: the program
-# customers run comes from the source anyone can read) and publishes a GitHub Release with every customer file. Customers
-# download without any account, and the Windows package always has the same address:
+# For each version tag it builds everything customers run from the source package in source/ (GPL-3.0-only: the program
+# comes from the source anyone can read): it runs the tests, builds the multi-arch image and pushes it to GHCR, signs it,
+# builds the Windows package and the SBOMs, signs every file, and publishes a GitHub Release with every customer file.
+# The repository is public, so GitHub's runners cost nothing here; the private repository's free minutes are shared by
+# every private repository and were used up (December 2026).
+# Customers download without any account, and the Windows package always has the same address:
 #   https://github.com/europower-enerji/edge-agent-release/releases/latest/download/votech-edge-agent-windows-x64.zip
-# It needs no secret: the repository's own token creates the release.
+# It needs no secret: the repository's own token pushes the image and creates the release (the edge-agent package needs
+# this repository with Write under "Manage Actions access"), and the image and every file are signed keyless (Sigstore)
+# with this workflow's GitHub identity (EMS-464). README.md, "Check the signature", shows the check.
 name: Release
 
 on:
@@ -13,45 +18,227 @@ on:
     tags: ["v*.*.*"]
 
 permissions:
-  contents: write
+  contents: write # create the release, pin the compose file on main
+  packages: write # push the image and its signatures to ghcr.io
+  id-token: write # Sigstore keyless signing
+
+env:
+  IMAGE: ghcr.io/europower-enerji/edge-agent
+  # Shown under the package name on GHCR (at most 512 characters); the same text as the Dockerfile's label
+  IMAGE_DESCRIPTION: "Votech Edge Agent reads IEC 60870-5-104 and Modbus devices on site and sends every reading securely to Votech. Installation guide for Windows and Linux and the source code: https://github.com/europower-enerji/edge-agent-release"
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Only these GitHub users may publish and sign a release (EMS-464, A-02): the free plan has no tag protection or
+      # required reviewer, so the workflow checks who pushed the tag and who started this run
+      - name: Check who releases
+        env:
+          RELEASERS: amin-abbasi
+        run: |
+          for who in "$GITHUB_ACTOR" "$GITHUB_TRIGGERING_ACTOR"; do
+            if [[ " $RELEASERS " != *" $who "* ]]; then
+              echo "::error::$who may not publish a release (allowed: $RELEASERS)"
+              exit 1
+            fi
+          done
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The source package unpacks to votech-agent/ and votech-shared/protobuf/, outside this checkout, so the tests
+      # treat it as a source package (every file published) and not as a git checkout
+      - name: Unpack the source package
+        id: source
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          package="source/edge-agent-${version}-source.tar.gz"
+          [[ -f "$package" ]] || { echo "::error::$package is missing"; exit 1; }
+          src="$RUNNER_TEMP/src"
+          mkdir -p "$src" dist
+          tar -xzf "$package" -C "$src"
+          # git archive writes the agent commit into the package; the image carries it as its revision
+          revision="$(gzip -dc "$package" | git get-tar-commit-id)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no agent commit in $package"; exit 1; }
+          csproj_version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$src/votech-agent/src/Votech.Edge.Service/Votech.Edge.Service.csproj" | head -n1)"
+          [[ "$csproj_version" == "$version" ]] || { echo "::error::Tag $GITHUB_REF_NAME does not match <Version> $csproj_version"; exit 1; }
+          {
+            echo "version=$version"
+            echo "revision=$revision"
+            echo "dir=$src/votech-agent"
+            echo "shared=$src/votech-shared"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: 10.0.x
 
-      - name: Build the Windows package from the source package
+      # The native IEC 61850 library is built from the sources in the source package: for Linux by the tests, cross-compiled
+      # for Windows by the package build (cmake is on the runner)
+      - name: Install the MinGW cross-compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mingw-w64
+
+      - name: Run the tests
+        working-directory: ${{ steps.source.outputs.dir }}
+        run: dotnet test Votech.Edge.sln --configuration Release
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A version is immutable once published. Re-running this workflow for the same agent commit is allowed; publishing
+      # the same version from another commit is not.
+      - name: Refuse to overwrite a published version
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          REVISION: ${{ steps.source.outputs.revision }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          mkdir -p build dist
-          tar -xzf "source/edge-agent-${version}-source.tar.gz" -C build
-          bash build/votech-agent/deploy/windows/build-package.sh "$PWD/dist"
+          ref="$IMAGE:$VERSION"
+          if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+            published="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' \
+              | jq -r '."linux/amd64".config.Labels["org.opencontainers.image.revision"]')"
+            if [[ "$published" != "$REVISION" ]]; then
+              echo "::error::$ref was already published from commit $published. Bump <Version> instead."
+              exit 1
+            fi
+            echo "$ref already published from this commit; continuing."
+          fi
+
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          labels: |
+            org.opencontainers.image.licenses=GPL-3.0-only
+            org.opencontainers.image.source=https://github.com/europower-enerji/edge-agent-release
+            org.opencontainers.image.url=https://github.com/europower-enerji/edge-agent-release
+            org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+            org.opencontainers.image.title=votech-agent
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.source.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.source.outputs.version }}
+            type=semver,pattern={{major}},value=${{ steps.source.outputs.version }}
+            type=raw,value=latest,enable=${{ !contains(steps.source.outputs.version, '-') }}
+
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ steps.source.outputs.dir }}
+          file: ${{ steps.source.outputs.dir }}/deploy/Dockerfile
+          build-contexts: shared=${{ steps.source.outputs.shared }}
+          build-args: SOURCE_REVISION=${{ steps.source.outputs.revision }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # A multi-arch package page takes its description from the index's annotations, not from labels
+          annotations: |
+            index:org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
+            index:org.opencontainers.image.source=https://github.com/europower-enerji/edge-agent-release
+            index:org.opencontainers.image.licenses=GPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # cosign for keyless signing (Sigstore): the signature is bound to this workflow's GitHub identity, no key is kept
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # The signature covers the digest, so it holds for every tag of this image. Customers and update.sh check it with:
+      # cosign verify --certificate-identity-regexp <this workflow on a v tag>. Up to three tries, 30 s apart: the public
+      # Sigstore log (Rekor) sometimes answers 502 for a short while.
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for try in 1 2 3; do
+            cosign sign --yes "$IMAGE@$DIGEST" && exit 0
+            [ "$try" = 3 ] || { echo "Signing failed, trying again in 30 s"; sleep 30; }
+          done
+          exit 1
+
+      # A Windows service of this version, self-contained (EMS-218): install.ps1, env.example, README.md, the program
+      - name: Build the Windows package
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          bash "${{ steps.source.outputs.dir }}/deploy/windows/build-package.sh" "$PWD/dist"
           # The same package under a name without the version, for the address that always gives the latest one
-          cp "dist/votech-edge-agent-${version}-windows-x64.zip" dist/votech-edge-agent-windows-x64.zip
+          cp "dist/votech-edge-agent-${VERSION}-windows-x64.zip" dist/votech-edge-agent-windows-x64.zip
           (cd dist && sha256sum votech-edge-agent-windows-x64.zip > votech-edge-agent-windows-x64.zip.sha256)
+
+      # CycloneDX SBOMs of this release (EMS-610, NIS2): the NuGet packages and the native libiec61850 and Mbed TLS,
+      # and everything in the published image
+      - name: Build the SBOMs
+        working-directory: ${{ steps.source.outputs.dir }}
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: tools/sbom/build-sbom.sh "$VERSION" "$GITHUB_WORKSPACE/dist" "$IMAGE:$VERSION"
+
+      # The compose file names the version and its digest: Docker pulls exactly the image that was signed (EMS-609)
+      - name: Assemble the customer files
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          src="${{ steps.source.outputs.dir }}"
+          sed -E "s#^([[:space:]]*image: ${IMAGE}:).*#\1${VERSION}@${DIGEST}#" "$src/deploy/customer/docker-compose.yml" > dist/docker-compose.yml
+          grep -q "image: ${IMAGE}:${VERSION}@${DIGEST}\$" dist/docker-compose.yml
+          cp "$src/deploy/customer/env.example" "$src/deploy/customer/README.md" "$src/deploy/customer/update.sh" dist/
+          cp "source/edge-agent-${VERSION}-source.tar.gz" dist/
+
+      # The image SBOM as a signed attestation on the image, and a signature bundle for every file of this release
+      - name: Sign the SBOM and the release files
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          # Up to three tries, 30 s apart, as for the image
+          retry() { for try in 1 2 3; do "$@" && return 0; [ "$try" = 3 ] || { echo "cosign failed, trying again in 30 s"; sleep 30; }; done; return 1; }
+          retry cosign attest --yes --type cyclonedx --predicate "dist/edge-agent-${VERSION}-image-sbom.cdx.json" "$IMAGE@$DIGEST"
+          for f in dist/*; do
+            case "$f" in *.sigstore.json|*.sha256) continue ;; esac
+            retry cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+          done
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.source.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
           {
-            echo "Votech Edge Agent ${version}"
+            echo "Votech Edge Agent ${VERSION}"
             echo
-            echo "- **Windows Server, or Windows without Docker:** \`votech-edge-agent-windows-x64.zip\` (the same as \`votech-edge-agent-${version}-windows-x64.zip\`). Unpack it and run \`install.ps1\` in PowerShell as administrator: README.md, \"On Windows: install the agent as a Windows service\"."
-            echo "- **Linux, or Windows 10/11 with Docker Desktop:** \`docker-compose.yml\` (image \`ghcr.io/europower-enerji/edge-agent:${version}\`) and \`env.example\`: README.md, steps 1 to 7."
-            echo "- **Upgrade:** keep your \`.env\`. Windows: run \`install.ps1\` of the new package. Docker: the new \`docker-compose.yml\`, then \`docker compose up -d\`."
-            echo "- **Source:** the agent is free software (GPL-3.0-only). \`edge-agent-${version}-source.tar.gz\` holds the complete source; the Windows package of this release was built from it."
+            echo "- **Windows Server, or Windows without Docker:** \`votech-edge-agent-windows-x64.zip\` (the same as \`votech-edge-agent-${VERSION}-windows-x64.zip\`). Unpack it and run \`install.ps1\` in PowerShell as administrator: README.md, \"On Windows: install the agent as a Windows service\"."
+            echo "- **Linux, or Windows 10/11 with Docker Desktop:** \`docker-compose.yml\` (image \`${IMAGE}:${VERSION}\`, linux/amd64 and linux/arm64, pinned to its digest) and \`env.example\`: README.md, steps 1 to 7."
+            echo "- **Upgrade:** keep your \`.env\`. Windows: run \`install.ps1\` of the new package. Linux: \`update.sh\` checks the image and goes back by itself when the new version does not stay up. Docker Desktop: the new \`docker-compose.yml\`, then \`docker compose up -d\`."
+            echo "- **Check before installing:** the image and every file are signed by this repository's release workflow; each \`.sigstore.json\` is the signature of the file it is named after. README.md, \"Check the signature\"."
+            echo "- **SBOM (CycloneDX):** \`edge-agent-${VERSION}-sbom.cdx.json\` lists the packages and native libraries of the agent, \`edge-agent-${VERSION}-image-sbom.cdx.json\` everything in the image."
+            echo "- **Source:** the agent is free software (GPL-3.0-only). \`edge-agent-${VERSION}-source.tar.gz\` holds the complete source; the image and the Windows package of this release were built from it."
           } > notes.md
-          args=(--title "Votech Edge Agent ${version}" --notes-file notes.md --verify-tag)
-          if [[ "$version" == *-* ]]; then args+=(--prerelease); else args+=(--latest); fi
+          args=(--title "Votech Edge Agent ${VERSION}" --notes-file notes.md --verify-tag)
+          if [[ "$VERSION" == *-* ]]; then args+=(--prerelease); else args+=(--latest); fi
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" "${args[@]}"
-          gh release upload "$GITHUB_REF_NAME" --clobber \
-            dist/votech-edge-agent-windows-x64.zip dist/votech-edge-agent-windows-x64.zip.sha256 \
-            "dist/votech-edge-agent-${version}-windows-x64.zip" "dist/votech-edge-agent-${version}-windows-x64.zip.sha256" \
-            docker-compose.yml env.example README.md "source/edge-agent-${version}-source.tar.gz"
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+
+      # The front page always offers the compose file of the latest stable release, pinned to its signed digest
+      - name: Pin the compose file on main
+        if: ${{ !contains(steps.source.outputs.version, '-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/contents/docker-compose.yml?ref=main" --jq .sha 2>/dev/null || true)"
+          args=(-X PUT "repos/$GITHUB_REPOSITORY/contents/docker-compose.yml"
+                -f message="Votech Edge Agent $VERSION: docker-compose.yml pinned to the signed image"
+                -f branch=main
+                -f content="$(base64 -w0 dist/docker-compose.yml)")
+          [[ -n "$sha" ]] && args+=(-f sha="$sha")
+          gh api "${args[@]}" --silent
