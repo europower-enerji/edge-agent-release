@@ -58,7 +58,8 @@ jobs:
           mkdir -p "$src" dist
           tar -xzf "$package" -C "$src"
           # git archive writes the agent commit into the package; the image carries it as its revision
-          revision="$(gzip -dc "$package" | git get-tar-commit-id)"
+          # get-tar-commit-id reads only the first block, so gzip is cut off; "|| true" keeps that from failing the step
+          revision="$( (gzip -dc "$package" || true) | git get-tar-commit-id)"
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no agent commit in $package"; exit 1; }
           csproj_version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$src/votech-agent/src/Votech.Edge.Service/Votech.Edge.Service.csproj" | head -n1)"
           [[ "$csproj_version" == "$version" ]] || { echo "::error::Tag $GITHUB_REF_NAME does not match <Version> $csproj_version"; exit 1; }
@@ -101,7 +102,7 @@ jobs:
           ref="$IMAGE:$VERSION"
           if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
             published="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' \
-              | jq -r '."linux/amd64".config.Labels["org.opencontainers.image.revision"]')"
+              | jq -r 'if has("linux/amd64") then ."linux/amd64" else . end | .config.Labels["org.opencontainers.image.revision"]')"
             if [[ "$published" != "$REVISION" ]]; then
               echo "::error::$ref was already published from commit $published. Bump <Version> instead."
               exit 1
@@ -180,7 +181,8 @@ jobs:
         working-directory: ${{ steps.source.outputs.dir }}
         env:
           VERSION: ${{ steps.source.outputs.version }}
-        run: tools/sbom/build-sbom.sh "$VERSION" "$GITHUB_WORKSPACE/dist" "$IMAGE:$VERSION"
+        # Through bash: the source package keeps git's file modes, and this script is not marked executable
+        run: bash tools/sbom/build-sbom.sh "$VERSION" "$GITHUB_WORKSPACE/dist" "$IMAGE:$VERSION"
 
       # The compose file names the version and its digest: Docker pulls exactly the image that was signed (EMS-609)
       - name: Assemble the customer files
