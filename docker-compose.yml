@@ -26,7 +26,7 @@ name: edge-agent
 
 services:
   edge-agent:
-    image: ghcr.io/europower-enerji/edge-agent:4.6.0
+    image: ghcr.io/europower-enerji/edge-agent:4.19.1@sha256:6d921f9376fc6d3eb2a134d780bc29623172d7347b30b5de62249f958f5b8769
     container_name: edge-agent
     restart: unless-stopped
 
@@ -54,8 +54,13 @@ services:
       # and name their host. A file the agent cannot read stops it (see the certs volume below)
       EdgeAgent__Mqtt__CaCertificatePath: ${MQTT_CA_CERT:-}
       EdgeAgent__ApiCaCertificatePath: ${API_CA_CERT:-}
+      # The broker's certificate address (only when Votech gives you one): the agent gets its own certificate and
+      # connects there on port 443; the key stays in the data volume
+      EdgeAgent__Mqtt__CertificateBrokerHost: ${MQTT_CERT_HOST:-}
       # Encrypts the local SQLite buffer. Set it before the FIRST start and never change it
       EdgeAgent__Storage__DbPassword: ${DB_PASSWORD:-}
+      # Lets the agent send commands to field devices; off unless Votech commissioned this site's control path
+      EdgeAgent__Controls__Enabled: ${CONTROLS_ENABLED:-false}
       Serilog__MinimumLevel__Default: ${LOG_LEVEL:-Information}
 
       # ── Fixed (do not change) ───────────────────────────────────────────────
